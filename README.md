@@ -33,8 +33,24 @@ Hardening applied on top of upstream esaml 4.6.0 (see `CHANGELOG.md`):
 * inflated (DEFLATE) payloads are capped at 1 MiB
 * assertions are rejected while their `NotBefore` lies in the future (3 min skew allowed)
 * a prevously seen response is rejected as a replay for as long as it would be valid
-* SP-initiated responses must carry the `InResponseTo` of the request this session sent
+* SP-initiated responses must carry the `InResponseTo` of the request this browser sent
 * malformed XML yields a 403 instead of crashing the request process
+
+### Session cookies and `SameSite`
+
+The IdP returns its response as a cross-site POST to `/sso/sp/consume/...`.
+Browsers leave `SameSite=Lax` cookies off such a request, so what a sign-in
+must remember until then (relay state, IdP id, target URL, request `ID`) is
+kept in a separate cookie, `__Secure-samly_request`: encrypted with
+`conn.secret_key_base`, `SameSite=None; Secure; HttpOnly`, limited to the
+consume path, valid for 10 minutes and good for one response. Your own session
+cookie can therefore be `SameSite=Lax`; the session samly writes when it
+consumes a response reaches the browser, and is sent on the redirect that
+follows.
+
+Two things do not work with a `Lax` session cookie: single logout initiated
+through `/sso/auth/signout` (its response handling still reads the session),
+and `Samly.State.Session` lookups made *during* the IdP's POST.
 
 The vendored Erlang modules keep their original names (`esaml`, `esaml_sp`,
 `esaml_util`, `esaml_binding`, `xmerl_dsig`, `xmerl_c14n`), so they must not be
