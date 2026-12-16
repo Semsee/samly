@@ -2,7 +2,7 @@ defmodule Samly.AuthHandler do
   @moduledoc false
 
   import Plug.Conn
-  alias Samly.{Assertion, IdpData, Helper, State, Subject}
+  alias Samly.{Assertion, IdpData, Helper, RequestState, State, Subject}
 
   import Samly.RouterUtil, only: [ensure_sp_uris_set: 2, send_saml_request: 5, redirect: 3]
 
@@ -74,10 +74,12 @@ defmodule Samly.AuthHandler do
         conn
         |> State.delete_assertion(assertion_key)
         |> configure_session(renew: true)
-        |> put_session("relay_state", relay_state)
-        |> put_session("idp_id", idp_id)
-        |> put_session("target_url", target_url)
-        |> put_session("samly_request_id", Helper.request_id(req_xml_frag))
+        |> RequestState.put(sp, %{
+          relay_state: relay_state,
+          idp_id: idp_id,
+          target_url: target_url,
+          request_id: Helper.request_id(req_xml_frag)
+        })
         |> send_saml_request(
           idp_signin_url,
           idp.use_redirect_for_req,
