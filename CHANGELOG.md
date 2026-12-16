@@ -1,5 +1,18 @@
 # CHANGELOG
 
+### v1.6.0 (Semsee fork)
++   Keep the state of an SP-initiated sign-in (relay state, IdP id, target URL,
+    AuthnRequest `ID`) in its own cookie, `__Secure-samly_request`, instead of
+    the Plug session. The IdP answers with a cross-site POST, which browsers
+    send without `SameSite=Lax` cookies, so the host application's session
+    cookie no longer has to be `SameSite=None`. The cookie is encrypted with
+    `conn.secret_key_base`, `SameSite=None; Secure; HttpOnly`, scoped to the
+    consume path, lives 10 minutes and is deleted when a response is consumed.
++   Sign-in therefore requires HTTPS (or `localhost`) and a `secret_key_base`
+    on the conn, which a Phoenix endpoint sets
++   The `relay_state`, `idp_id`, `target_url` and `samly_request_id` session
+    keys are no longer written on sign-in. Single logout still uses the session.
+
 ### v1.5.0 (Semsee fork)
 +   Vendor the `esaml` 4.6.0 Erlang modules (they are no longer maintained) into `src/` and drop
     the Hex dependency, removing `cowboy`, `cowlib` and `ranch` from the dependency tree

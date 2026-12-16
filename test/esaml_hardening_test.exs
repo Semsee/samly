@@ -6,6 +6,9 @@ defmodule EsamlHardeningTest do
   """
   use ExUnit.Case, async: false
 
+  import Plug.Test
+  import Plug.Conn
+
   require Samly.Esaml
   require Record
   alias Samly.Esaml
@@ -15,6 +18,7 @@ defmodule EsamlHardeningTest do
   @deflate "urn:oasis:names:tc:SAML:2.0:bindings:URL-Encoding:DEFLATE"
   @recipient "https://sp.example.com/sso/sp/consume/idp"
   @audience "urn:test:sp"
+  @secret_key_base String.duplicate("samly test secret ", 4)
   @saml_ns [
     {~c"samlp", ~c"urn:oasis:names:tc:SAML:2.0:protocol"},
     {~c"saml", ~c"urn:oasis:names:tc:SAML:2.0:assertion"}
@@ -154,6 +158,74 @@ defmodule EsamlHardeningTest do
     end
   end
 
+  describe "Samly.SPHandler.consume_signin_response/1" do
+    setup ctx do
+      Samly.State.init(Samly.State.ETS)
+      idp = %Samly.IdpData{id: "idp", esaml_sp_rec: ctx.sp}
+      {:ok, idp: idp}
+    end
+
+    # A response to our own request arrives as a cross-site POST, so it carries
+    # the request-state cookie (SameSite=None) but not the session cookie.
+    test "accepts the response to the request this browser sent", ctx do
+      conn = consume(ctx, request_state(ctx, %{}))
+
+      assert conn.status == 302
+      assert get_resp_header(conn, "location") == ["/home"]
+      assert get_session(conn, "samly_assertion_key") == {"idp", "user@example.com"}
+      assert conn.resp_cookies[Samly.RequestState.cookie_name()].max_age == 0
+    end
+
+    test "refuses a response when the browser sent no request", ctx do
+      conn = consume(ctx, nil)
+
+      assert conn.status == 403
+      assert conn.resp_body =~ "invalid_relay_state"
+    end
+
+    test "refuses a response to a different request", ctx do
+      conn = consume(ctx, request_state(ctx, %{request_id: "id_request_2"}))
+
+      assert conn.status == 403
+      assert conn.resp_body =~ "invalid_in_response_to"
+    end
+
+    test "refuses a response whose relay state differs", ctx do
+      conn = consume(ctx, request_state(ctx, %{relay_state: "another"}))
+
+      assert conn.status == 403
+      assert conn.resp_body =~ "invalid_relay_state"
+    end
+
+    test "refuses a response meant for another IdP", ctx do
+      conn = consume(ctx, request_state(ctx, %{idp_id: "idp2"}))
+
+      assert conn.status == 403
+      assert conn.resp_body =~ "invalid_idp_id"
+    end
+  end
+
+  describe "Samly.RequestState" do
+    test "scopes a cross-site cookie to the consume path", ctx do
+      cookie = request_state(ctx, %{}).resp_cookies[Samly.RequestState.cookie_name()]
+
+      assert cookie.path == "/sso/sp/consume/idp"
+      assert cookie.same_site == "None"
+      assert cookie.secure
+      assert cookie.http_only
+      assert cookie.max_age == 600
+    end
+
+    test "ignores a cookie it did not write", ctx do
+      conn =
+        conn(:post, "/sso/sp/consume/idp")
+        |> Map.put(:secret_key_base, @secret_key_base)
+        |> put_req_cookie(Samly.RequestState.cookie_name(), "forged")
+
+      assert {_conn, nil} = Samly.RequestState.take(conn, ctx.sp)
+    end
+  end
+
   # -- helpers ---------------------------------------------------------------
 
   defp sp(cert, key) do
@@ -284,6 +356,45 @@ defmodule EsamlHardeningTest do
     </samlp:Response>
     """
     |> String.replace("\n", "")
+  end
+
+  # A response conn holding the request-state cookie a sign-in would have set.
+  defp request_state(ctx, overrides) do
+    state =
+      Map.merge(
+        %{relay_state: "rs", idp_id: "idp", target_url: "/home", request_id: "id_request_1"},
+        overrides
+      )
+
+    conn(:post, "/sso/auth/signin/idp")
+    |> Map.put(:secret_key_base, @secret_key_base)
+    |> Samly.RequestState.put(ctx.sp, state)
+  end
+
+  # POSTs a freshly signed response to the consume handler. `signin_conn` is the
+  # conn whose cookies the browser would send back, or nil for none.
+  defp consume(ctx, signin_conn) do
+    session_opts =
+      Plug.Session.init(
+        store: :cookie,
+        key: "_samly_test_session",
+        signing_salt: "salty signing",
+        encryption_salt: "salty enc"
+      )
+
+    params = %{"SAMLResponse" => signed_response(ctx), "RelayState" => "rs"}
+
+    conn =
+      conn(:post, "/sso/sp/consume/idp", params)
+      |> Map.put(:secret_key_base, @secret_key_base)
+
+    conn = if signin_conn, do: recycle_cookies(conn, signin_conn), else: conn
+
+    conn
+    |> Plug.Session.call(session_opts)
+    |> fetch_session()
+    |> put_private(:samly_idp, ctx.idp)
+    |> Samly.SPHandler.consume_signin_response()
   end
 
   defp fmt(datetime), do: datetime |> DateTime.truncate(:second) |> DateTime.to_iso8601()

@@ -5,7 +5,7 @@ defmodule Samly.SPHandler do
   import Plug.Conn
   alias Plug.Conn
   require Samly.Esaml
-  alias Samly.{Assertion, Esaml, Helper, IdpData, State, Subject}
+  alias Samly.{Assertion, Esaml, Helper, IdpData, RequestState, State, Subject}
 
   import Samly.RouterUtil, only: [ensure_sp_uris_set: 2, send_saml_request: 5, redirect: 3]
 
@@ -34,9 +34,13 @@ defmodule Samly.SPHandler do
     saml_response = conn.body_params["SAMLResponse"]
     relay_state = conn.body_params["RelayState"] |> safe_decode_www_form()
 
+    # The IdP's POST is cross-site, so the session cookie may not have come
+    # with it; the request state travels in its own cookie (see RequestState).
+    {conn, req_state} = RequestState.take(conn, sp)
+
     with(
       {:ok, assertion} <- Helper.decode_idp_auth_resp(sp, saml_encoding, saml_response),
-      :ok <- validate_authresp(conn, assertion, relay_state),
+      :ok <- validate_authresp(conn, req_state, assertion, relay_state),
       assertion = %{assertion | idp_id: idp_id},
       conn = conn |> put_private(:samly_assertion, assertion),
       {:halted, %Conn{halted: false} = conn} <- {:halted, pipethrough(conn, pipeline)}
@@ -48,7 +52,7 @@ defmodule Samly.SPHandler do
       nameid = assertion.subject.name
       assertion_key = {idp_id, nameid}
       conn = State.put_assertion(conn, assertion_key, assertion)
-      target_url = auth_target_url(conn, assertion, relay_state)
+      target_url = auth_target_url(req_state, assertion, relay_state)
 
       conn
       |> configure_session(renew: true)
@@ -75,8 +79,9 @@ defmodule Samly.SPHandler do
   end
 
   # IDP-initiated flow auth response
-  @spec validate_authresp(Conn.t(), Assertion.t(), binary) :: :ok | {:error, atom}
-  defp validate_authresp(conn, %{subject: %{in_response_to: ""}}, relay_state) do
+  @spec validate_authresp(Conn.t(), RequestState.t() | nil, Assertion.t(), binary) ::
+          :ok | {:error, atom}
+  defp validate_authresp(conn, _req_state, %{subject: %{in_response_to: ""}}, relay_state) do
     idp_data = conn.private[:samly_idp]
 
     if idp_data.allow_idp_initiated_flow do
@@ -96,27 +101,25 @@ defmodule Samly.SPHandler do
 
   # SP-initiated flow auth response.
   #
-  # Besides the relay state, the assertion's InResponseTo must name the
-  # AuthnRequest this session sent; otherwise a response minted for some other
-  # request (or browser) could be posted into this session.
-  defp validate_authresp(conn, %{subject: %{in_response_to: in_response_to}}, relay_state) do
+  # The response must answer the request this browser sent: same relay state,
+  # same IdP, and an InResponseTo naming our AuthnRequest. Otherwise a response
+  # minted for some other request (or browser) could be posted into this one.
+  # With no request state at all (cookie missing or expired) nothing matches.
+  defp validate_authresp(_conn, nil, _assertion, _relay_state) do
+    {:error, :invalid_relay_state}
+  end
+
+  defp validate_authresp(conn, req_state, %{subject: subject}, relay_state) do
     %IdpData{id: idp_id} = conn.private[:samly_idp]
-    rs_in_session = get_session(conn, "relay_state")
-    idp_id_in_session = get_session(conn, "idp_id")
-    url_in_session = get_session(conn, "target_url")
-    request_id_in_session = get_session(conn, "samly_request_id")
 
     cond do
-      rs_in_session == nil || rs_in_session != relay_state ->
+      req_state.relay_state != relay_state ->
         {:error, :invalid_relay_state}
 
-      idp_id_in_session == nil || idp_id_in_session != idp_id ->
+      req_state.idp_id != idp_id ->
         {:error, :invalid_idp_id}
 
-      url_in_session == nil ->
-        {:error, :invalid_target_url}
-
-      request_id_in_session == nil || request_id_in_session != in_response_to ->
+      req_state.request_id != subject.in_response_to ->
         {:error, :invalid_in_response_to}
 
       true ->
@@ -130,12 +133,9 @@ defmodule Samly.SPHandler do
     pipeline.call(conn, [])
   end
 
-  defp auth_target_url(_conn, %{subject: %{in_response_to: ""}}, ""), do: "/"
-  defp auth_target_url(_conn, %{subject: %{in_response_to: ""}}, url), do: url
-
-  defp auth_target_url(conn, _assertion, _relay_state) do
-    get_session(conn, "target_url") || "/"
-  end
+  defp auth_target_url(_req_state, %{subject: %{in_response_to: ""}}, ""), do: "/"
+  defp auth_target_url(_req_state, %{subject: %{in_response_to: ""}}, url), do: url
+  defp auth_target_url(req_state, _assertion, _relay_state), do: req_state.target_url || "/"
 
   def handle_logout_response(conn) do
     %IdpData{id: idp_id} = idp = conn.private[:samly_idp]

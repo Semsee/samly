@@ -1,7 +1,7 @@
 defmodule Samly.Mixfile do
   use Mix.Project
 
-  @version "1.5.0"
+  @version "1.6.0"
   @description "SAML Single-Sign-On Authentication for Plug/Phoenix Applications (Semsee fork, esaml vendored)"
   @source_url "https://github.com/Semsee/samly"
 
